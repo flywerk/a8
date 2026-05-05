@@ -520,7 +520,7 @@ def _ensure_chrome_cdp(port: int = _CDP_PORT) -> None:
     import time        # noqa: PLC0415
 
     if _cdp_port_alive(port):
-        return
+        return False  # already running, no extra wait needed
 
     if _is_chrome_running():
         raise RuntimeError(
@@ -549,11 +549,11 @@ def _ensure_chrome_cdp(port: int = _CDP_PORT) -> None:
     except Exception as exc:
         raise RuntimeError(f"Не удалось запустить Chrome:\n{exc}") from exc
 
-    # Wait up to 6 seconds for CDP to become available
+    # Wait up to 6 seconds for CDP port to become available
     for _ in range(12):
         time.sleep(0.5)
         if _cdp_port_alive(port):
-            return
+            return True  # freshly launched → caller should add extra delay
 
     raise RuntimeError(
         f"Chrome запустился, но не ответил на порту {port}.\n"
@@ -691,13 +691,23 @@ class ChannelsWorker(QThread):
         # If Chrome is not running at all, we launch it automatically.
         # If Chrome is running WITHOUT the debug port, we ask the user to close it.
         try:
-            _ensure_chrome_cdp()
+            chrome_just_launched = _ensure_chrome_cdp()
         except RuntimeError as exc:
             self.failed.emit(str(exc))
             return
 
         if self._stop:
             return
+
+        # If Chrome was just launched, wait 10 s so the browser fully initialises
+        # before we try to open tabs (CDP port is up but page list may be empty).
+        if chrome_just_launched:
+            for s in range(10, 0, -1):
+                if self._stop:
+                    return
+                self.countdown.emit(s)
+                if not self._interruptible_sleep(1000):
+                    return
 
         # ── Step 1: Get list of open Chrome tabs (HTTP) ───────────────────────
         try:
