@@ -459,6 +459,108 @@ _ORIGIN_HINT = (
 )
 
 
+def _cdp_port_alive(port: int = _CDP_PORT) -> bool:
+    """Return True if Chrome is already listening on the CDP port."""
+    import urllib.request  # noqa: PLC0415
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=2):
+            return True
+    except Exception:
+        return False
+
+
+def _is_chrome_running() -> bool:
+    """Return True if any chrome.exe process is alive (Windows only)."""
+    import subprocess  # noqa: PLC0415
+    try:
+        r = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq chrome.exe", "/NH"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return "chrome.exe" in r.stdout
+    except Exception:
+        return False
+
+
+def _find_chrome() -> str | None:
+    """Return path to chrome.exe or None if not found."""
+    import os  # noqa: PLC0415
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+    ]
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    try:
+        import winreg  # noqa: PLC0415
+        key = winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+        )
+        p = winreg.QueryValue(key, None)
+        if p and os.path.isfile(p):
+            return p
+    except Exception:
+        pass
+    return None
+
+
+def _ensure_chrome_cdp(port: int = _CDP_PORT) -> None:
+    """Make sure Chrome is running with CDP enabled on *port*.
+
+    Logic:
+      1. Port already open → nothing to do.
+      2. Chrome not running → launch it with the required flags.
+      3. Chrome running WITHOUT the port → raise RuntimeError asking user to
+         close it first (we can't hijack a running Chrome).
+    """
+    import subprocess  # noqa: PLC0415
+    import time        # noqa: PLC0415
+
+    if _cdp_port_alive(port):
+        return
+
+    if _is_chrome_running():
+        raise RuntimeError(
+            "Chrome уже работает, но БЕЗ порта отладки.\n\n"
+            "Закрой Chrome полностью (включая фоновые процессы):\n"
+            "  • В трее: ПКМ на иконке Chrome → «Выход»\n"
+            "  • Или: Диспетчер задач → завершить все chrome.exe\n\n"
+            "После закрытия нажми START ещё раз — программа\n"
+            "запустит Chrome сама с нужными настройками."
+        )
+
+    chrome = _find_chrome()
+    if not chrome:
+        raise RuntimeError(
+            "Google Chrome не найден на этом компьютере.\n"
+            "Установи Chrome и попробуй снова."
+        )
+
+    try:
+        subprocess.Popen([
+            chrome,
+            f"--remote-debugging-port={port}",
+            "--remote-allow-origins=*",
+            "--no-first-run",
+        ])
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось запустить Chrome:\n{exc}") from exc
+
+    # Wait up to 6 seconds for CDP to become available
+    for _ in range(12):
+        time.sleep(0.5)
+        if _cdp_port_alive(port):
+            return
+
+    raise RuntimeError(
+        f"Chrome запустился, но не ответил на порту {port}.\n"
+        "Попробуй снова через несколько секунд."
+    )
+
+
 def _cdp_http(path: str, port: int = _CDP_PORT) -> object:
     """GET request to Chrome's CDP HTTP endpoint; returns parsed JSON."""
     import urllib.request  # noqa: PLC0415
@@ -470,8 +572,6 @@ def _cdp_http(path: str, port: int = _CDP_PORT) -> object:
     except Exception as exc:
         raise RuntimeError(
             f"Chrome не отвечает на порту {port}.\n"
-            f"Запусти Chrome с флагами:\n"
-            f"  --remote-debugging-port={port} --remote-allow-origins=*\n"
             f"Техническая ошибка: {exc}"
         ) from exc
 
@@ -585,6 +685,18 @@ class ChannelsWorker(QThread):
                 "Не найден модуль websocket-client.\n"
                 "Пересобери exe через GitHub Actions."
             )
+            return
+
+        # ── Step 0: Ensure Chrome is running with CDP flags ───────────────────
+        # If Chrome is not running at all, we launch it automatically.
+        # If Chrome is running WITHOUT the debug port, we ask the user to close it.
+        try:
+            _ensure_chrome_cdp()
+        except RuntimeError as exc:
+            self.failed.emit(str(exc))
+            return
+
+        if self._stop:
             return
 
         # ── Step 1: Get list of open Chrome tabs (HTTP) ───────────────────────
