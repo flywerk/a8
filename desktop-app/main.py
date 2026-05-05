@@ -428,49 +428,35 @@ class ClickerWorker(QThread):
 # ---------------------------------------------------------------------------
 # Channels worker — Chrome DevTools Protocol (CDP) approach:
 #
-#   Chrome must be launched with --remote-debugging-port=9222.
-#   See README §2 for a ready-made shortcut command.
+#   Chrome must be launched with TWO flags:
+#     --remote-debugging-port=9222 --remote-allow-origins=*
+#   See README §2 for the ready-made shortcut command.
 #
-#   Flow (pure HTTP, zero WebSocket):
-#     1. GET http://127.0.0.1:9222/json           → list open tabs
+#   Flow:
+#     1. GET http://127.0.0.1:9222/json           → list open tabs (HTTP)
 #     2. Pick the tab whose URL contains "maxstat" (or first page tab)
-#     3. Fetch that page URL directly with urllib  → parse <a>MAX</a> hrefs
-#     4. For each URL: GET /json/new?<url>         → Chrome opens a new tab
+#     3. WebSocket → Runtime.evaluate JS          → collect <a>MAX</a> hrefs
+#        (needed because maxstat.ru is a JS-rendered SPA; raw HTML has no links)
+#     4. For each URL: GET /json/new?<url>         → Chrome opens new tab (HTTP)
 #
-#   No WebSocket, no --remote-allow-origins flag needed.
 #   No pyautogui, no numpy, no clipboard, no keyboard simulation.
+#   Requires: websocket-client (bundled in the exe).
 # ---------------------------------------------------------------------------
 
 _CDP_PORT = 9222
 
-import html.parser as _html_parser  # noqa: E402
+_JS_GET_MAX_LINKS = (
+    "JSON.stringify("
+    "[...document.querySelectorAll('a')]"
+    ".filter(a => a.innerText.trim() === 'MAX' && a.href.startsWith('http'))"
+    ".map(a => a.href)"
+    ")"
+)
 
-
-class _MaxLinkParser(_html_parser.HTMLParser):
-    """Minimal HTML parser that collects hrefs of <a> tags whose text is 'MAX'."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.links: list[str] = []
-        self._href: str = ""
-        self._in_a: bool = False
-
-    def handle_starttag(self, tag: str, attrs: list) -> None:
-        if tag == "a":
-            attrs_dict = dict(attrs)
-            href = attrs_dict.get("href", "")
-            if href.startswith("http"):
-                self._href = href
-                self._in_a = True
-
-    def handle_data(self, data: str) -> None:
-        if self._in_a and data.strip() == "MAX":
-            self.links.append(self._href)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "a":
-            self._in_a = False
-            self._href = ""
+_ORIGIN_HINT = (
+    "\n\nВажно: в ярлыке Chrome должен быть флаг --remote-allow-origins=*\n"
+    'Пример: "chrome.exe" --remote-debugging-port=9222 --remote-allow-origins=*'
+)
 
 
 def _cdp_http(path: str, port: int = _CDP_PORT) -> object:
@@ -484,32 +470,49 @@ def _cdp_http(path: str, port: int = _CDP_PORT) -> object:
     except Exception as exc:
         raise RuntimeError(
             f"Chrome не отвечает на порту {port}.\n"
-            f"Запусти Chrome с флагом: --remote-debugging-port={port}\n"
+            f"Запусти Chrome с флагами:\n"
+            f"  --remote-debugging-port={port} --remote-allow-origins=*\n"
             f"Техническая ошибка: {exc}"
         ) from exc
 
 
-def _fetch_max_links(page_url: str) -> list[str]:
-    """Fetch the maxstat page and parse all <a>MAX</a> hrefs from its HTML."""
-    import urllib.request  # noqa: PLC0415
+def _cdp_ws_call(ws_url: str, method: str, params: dict, timeout: float = 10.0) -> dict:
+    """Send one CDP command over WebSocket; returns result dict.
 
-    req = urllib.request.Request(
-        page_url,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120"},
-    )
+    All exceptions are converted to RuntimeError so callers never see
+    unexpected exception types escaping into QThread.run().
+    """
+    import websocket  # noqa: PLC0415
+
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            html = resp.read().decode("utf-8", errors="replace")
+        ws = websocket.create_connection(ws_url, timeout=timeout)
     except Exception as exc:
-        raise RuntimeError(f"Не удалось загрузить страницу {page_url}:\n{exc}") from exc
+        msg = str(exc)
+        hint = _ORIGIN_HINT if "403" in msg or "origin" in msg.lower() else ""
+        raise RuntimeError(f"Не удалось подключиться к Chrome WebSocket: {exc}{hint}") from exc
 
-    parser = _MaxLinkParser()
-    parser.feed(html)
-    return parser.links
+    try:
+        ws.send(json.dumps({"id": 1, "method": method, "params": params}))
+        while True:
+            raw = ws.recv()
+            msg = json.loads(raw)
+            if msg.get("id") == 1:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP ошибка: {msg['error']}")
+                return msg.get("result", {})
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"Ошибка CDP соединения: {exc}") from exc
+    finally:
+        try:
+            ws.close()
+        except Exception:
+            pass
 
 
 def _cdp_open_tab(url: str, port: int = _CDP_PORT) -> None:
-    """Open a new Chrome tab via CDP HTTP endpoint (no WebSocket needed)."""
+    """Open a new Chrome tab via CDP HTTP /json/new (no WebSocket needed)."""
     import urllib.request  # noqa: PLC0415
     import urllib.parse    # noqa: PLC0415
 
@@ -575,7 +578,16 @@ class ChannelsWorker(QThread):
             self.finished_ok.emit()
             return
 
-        # ── Step 1: Get list of open Chrome tabs via CDP HTTP ─────────────────
+        try:
+            import websocket  # noqa: PLC0415
+        except ImportError:
+            self.failed.emit(
+                "Не найден модуль websocket-client.\n"
+                "Пересобери exe через GitHub Actions."
+            )
+            return
+
+        # ── Step 1: Get list of open Chrome tabs (HTTP) ───────────────────────
         try:
             tabs: list = _cdp_http("/json")  # type: ignore[assignment]
         except RuntimeError as exc:
@@ -586,40 +598,55 @@ class ChannelsWorker(QThread):
         if not page_tabs:
             self.failed.emit(
                 "В Chrome нет открытых вкладок.\n"
-                f"Убедись, что Chrome запущен с --remote-debugging-port={_CDP_PORT} "
+                "Убедись, что Chrome запущен с флагами:\n"
+                "  --remote-debugging-port=9222 --remote-allow-origins=*\n"
                 "и открыта страница каталога maxstat.ru."
             )
             return
 
-        # Prefer tab whose URL contains "maxstat"; fall back to first page tab
         target_tab = next(
             (t for t in page_tabs if "maxstat" in t.get("url", "")),
             page_tabs[0],
         )
-        page_url: str = target_tab.get("url", "")
-        if not page_url or not page_url.startswith("http"):
+        tab_ws_url: str = target_tab.get("webSocketDebuggerUrl", "")
+        if not tab_ws_url:
             self.failed.emit(
-                "Не найдена подходящая вкладка.\n"
-                "Открой страницу https://maxstat.ru/catalog в Chrome."
+                "Chrome не вернул WebSocket URL для вкладки.\n"
+                "Перезапусти Chrome с флагами:\n"
+                "  --remote-debugging-port=9222 --remote-allow-origins=*"
             )
             return
 
         if self._stop:
             return
 
-        # ── Step 2: Fetch the page and parse MAX links (no WebSocket!) ────────
+        # ── Step 2: Execute JS in the tab to collect MAX links (WebSocket) ────
+        # maxstat.ru is a JS-rendered SPA — links only exist in live DOM,
+        # not in the raw HTML, so we must evaluate JS in the browser context.
         try:
-            urls: list[str] = _fetch_max_links(page_url)
+            result = _cdp_ws_call(
+                tab_ws_url,
+                "Runtime.evaluate",
+                {"expression": _JS_GET_MAX_LINKS, "returnByValue": True},
+            )
         except RuntimeError as exc:
-            self.failed.emit(str(exc))
+            self.failed.emit(f"Ошибка выполнения JS в Chrome:\n{exc}")
             return
+
+        raw_value = result.get("result", {}).get("value") or "[]"
+        try:
+            urls: list[str] = json.loads(raw_value)
+            if not isinstance(urls, list):
+                urls = []
+        except Exception:
+            urls = []
 
         if not urls:
             self.failed.emit(
                 "На странице не найдено ссылок MAX.\n"
                 "Убедись, что страница каталога полностью загружена "
                 "(виден столбец «Ссылка» с надписями MAX).\n"
-                f"Использовалась страница: {page_url}"
+                f"Текущая вкладка: {target_tab.get('url', '?')}"
             )
             return
 
@@ -629,7 +656,7 @@ class ChannelsWorker(QThread):
         if self._stop:
             return
 
-        # ── Step 3: Open each URL as a new Chrome tab via /json/new ──────────
+        # ── Step 3: Open each URL as a new Chrome tab (HTTP /json/new) ────────
         for idx, url in enumerate(urls):
             if self._stop:
                 break
